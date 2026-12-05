@@ -33,6 +33,7 @@ REQUIRED_CONFIG = (
     f"TARGET_rtl9617c_generic_DEVICE_{PROFILE}",
     "PACKAGE_audio-support", "PACKAGE_kmod-sound-core",
     "PACKAGE_kmod-rtl9617c-fxs", "PACKAGE_rtl9617c-fxs-tools",
+    "PACKAGE_luci-app-firewall", "PACKAGE_luci-app-package-manager",
     "PACKAGE_luci-app-rtl9617c-fxs",
     "PACKAGE_luci-i18n-rtl9617c-fxs-zh-cn",
 )
