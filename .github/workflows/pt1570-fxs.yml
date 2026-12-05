@@ -21,6 +21,8 @@ jobs:
           mkdir -p audio-tools
           aarch64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static -pthread fxs-build-kit/tools/fxs-alsa-test.c -o audio-tools/fxs-alsa-test
           aarch64-linux-gnu-gcc -std=gnu11 -O2 -Wall -Wextra -static rtl9617c-packages/rtl9617c-fxs/rtl9617c-fxs/tools/fxs-bridge.c -lm -o audio-tools/fxs-bridge
+          aarch64-linux-gnu-gcc -std=c99 -O2 -Wall -Wextra -Werror -static fxs-build-kit/tools/fxs-bridge-stream.c -o audio-tools/fxs-bridge-stream
+          cp fxs-build-kit/tools/fxs-bridge-stream.c audio-tools/
           cp fxs-build-kit/tools/fxs-alsa-test.c audio-tools/
           cp rtl9617c-packages/rtl9617c-fxs/rtl9617c-fxs/tools/fxs-bridge.c audio-tools/
           aarch64-linux-gnu-gcc --version > audio-tools/compiler.txt
