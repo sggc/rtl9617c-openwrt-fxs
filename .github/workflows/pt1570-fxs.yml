@@ -1,13 +1,14 @@
-name: PT1570 H10 FXS firmware
+name: PT1570 H10 SLIC diagnostic module
 
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: pt1570-fxs-${{ github.ref }}
+  group: pt1570-slic-diag-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -45,14 +46,22 @@ jobs:
           mkdir -p evidence
           rustc -Vv > evidence/rustc-version.txt
           cargo -V > evidence/cargo-version.txt
+      - name: Download exact successful firmware baseline
+        uses: actions/download-artifact@v4
+        with:
+          name: pt1570-h10-fxs-firmware-3
+          run-id: 47475301678
+          github-token: ${{ github.token }}
+          path: baseline
       - name: Prepare FXS configuration and sources
         run: |
           set -euo pipefail
-          python3 kit/fxs-build-kit/scripts/prepare.py --openwrt openwrt 2>&1 | tee prepare.log
+          python3 kit/fxs-build-kit/scripts/prepare-slic-build.py --openwrt openwrt --baseline baseline 2>&1 | tee prepare.log
           mkdir -p evidence
           cp openwrt/.config evidence/full.config
           cp openwrt/.fxs-build-source.json evidence/source.json
           git -C openwrt diff --binary > evidence/board.patch
+          python3 kit/fxs-build-kit/scripts/instrument-slic.py --source openwrt/feeds/rtl9617c/rtl9617c-fxs/rtl9617c-fxs/kmod/rtl9617c-fxs.c --evidence evidence/slic-instrumentation
       - name: Download sources
         working-directory: openwrt
         run: |
@@ -87,23 +96,22 @@ jobs:
           cp openwrt/.config evidence/final.config
           git -C openwrt diff --binary > evidence/final-source.patch
           cp openwrt/bin/targets/rtl9617c/generic/fxs-build-verification.json evidence/
-      - name: Upload firmware and all matching APK packages
-        if: success()
+      - name: Check installed kernel ABI and assemble diagnostic module
+        run: |
+          set -euo pipefail
+          python3 kit/fxs-build-kit/scripts/collect-slic-module.py --openwrt openwrt --evidence evidence --output slic-module
+      - name: Upload matching diagnostic module
         uses: actions/upload-artifact@v4
         with:
-          name: pt1570-h10-fxs-firmware-${{ github.run_number }}
-          path: |
-            openwrt/bin/targets/rtl9617c/generic/
-            openwrt/bin/packages/
-            evidence/
+          name: pt1570-slic-diagnostic-${{ github.run_number }}
+          path: slic-module/
           retention-days: 30
           if-no-files-found: error
-          compression-level: 1
       - name: Upload build diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pt1570-h10-fxs-logs-${{ github.run_number }}
+          name: pt1570-slic-logs-${{ github.run_number }}
           path: |
             *.log
             evidence/
