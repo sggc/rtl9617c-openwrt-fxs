@@ -157,6 +157,16 @@ static int setup_pcm(int fd) {
     interval_set(&p, SNDRV_PCM_HW_PARAM_PERIODS, PERIODS);
     interval_set(&p, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, BUFFER);
     if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &p) < 0) return -1;
+    {
+        const unsigned names[] = {SNDRV_PCM_HW_PARAM_RATE, SNDRV_PCM_HW_PARAM_CHANNELS,
+            SNDRV_PCM_HW_PARAM_PERIOD_SIZE, SNDRV_PCM_HW_PARAM_PERIODS, SNDRV_PCM_HW_PARAM_BUFFER_SIZE};
+        const unsigned values[] = {RATE, 1, PERIOD, PERIODS, BUFFER};
+        unsigned i;
+        for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            const struct snd_interval *v = &p.intervals[names[i] - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL];
+            if (v->min != values[i] || v->max != values[i] || v->empty) { errno = EPROTO; return -1; }
+        }
+    }
     while (boundary <= (snd_pcm_uframes_t)LONG_MAX / 2 - BUFFER) boundary *= 2;
     memset(&s, 0, sizeof(s));
     s.tstamp_mode = SNDRV_PCM_TSTAMP_NONE;
@@ -250,6 +260,13 @@ int main(int argc, char **argv) {
     {
         int fds[2] = {r.playback, r.capture}; unsigned j;
         for (j = 0; j < 2; j++) {
+            struct snd_pcm_info info;
+            memset(&info, 0, sizeof(info));
+            if (ioctl(fds[j], SNDRV_PCM_IOCTL_INFO, &info) < 0 || info.card != 0 || info.device != 0 ||
+                info.stream != (j == 0 ? SNDRV_PCM_STREAM_PLAYBACK : SNDRV_PCM_STREAM_CAPTURE) ||
+                strncmp((const char *)info.id, "FXS PCM", sizeof(info.id))) {
+                errno = ENODEV; fail(&r, "ALSA PCM identity mismatch"); goto done;
+            }
             if (rejected(fds[j], 16000, 1, SNDRV_PCM_FORMAT_S16_LE) ||
                 rejected(fds[j], RATE, 2, SNDRV_PCM_FORMAT_S16_LE) ||
                 rejected(fds[j], RATE, 1, SNDRV_PCM_FORMAT_U8)) { fail(&r, "unsupported ALSA format unexpectedly accepted"); goto done; }
@@ -265,7 +282,10 @@ int main(int argc, char **argv) {
     if (attr("stats", r.before, sizeof(r.before))) { fail(&r, "before stats"); goto done; }
     /* Prefill 320 ms before START; capture begins first. No FXS read/write. */
     while (r.tx_frames < BUFFER && !r.error && !stop_signal) {
-        long n = transfer(&r, r.playback, 0, tx + r.tx_frames * 2, PERIOD);
+        size_t want = BUFFER - r.tx_frames;
+        long n;
+        if (want > PERIOD) want = PERIOD;
+        n = transfer(&r, r.playback, 0, tx + r.tx_frames * 2, want);
         if (n <= 0) { if (!r.error) { errno = EIO; fail(&r, "ALSA playback prefill stalled"); } break; }
         r.tx_frames += (size_t)n;
     }
