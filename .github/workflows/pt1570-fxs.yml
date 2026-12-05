@@ -1,0 +1,98 @@
+name: PT1570 H10 FXS firmware
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pt1570-fxs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout build kit
+        uses: actions/checkout@v4
+        with:
+          path: kit
+          persist-credentials: false
+      - name: Checkout pinned OpenWrt
+        uses: actions/checkout@v4
+        with:
+          repository: lyq1996/rtl9617c-openwrt
+          ref: d92c331f0666b57ecf1e53d88d1c5ca48c9101ff
+          path: openwrt
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libelf-dev libncurses-dev libssl-dev python3 python3-setuptools python3-pyelftools rsync swig unzip zlib1g-dev file wget curl zstd time
+          df -h .
+      - name: Install pinned Rust toolchain for PON control
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal
+          rustup default 1.91.1
+          rustup target add aarch64-unknown-linux-musl --toolchain 1.91.1
+          mkdir -p evidence
+          rustc -Vv > evidence/rustc-version.txt
+          cargo -V > evidence/cargo-version.txt
+      - name: Prepare FXS configuration and sources
+        run: |
+          set -euo pipefail
+          python3 kit/fxs-build-kit/scripts/prepare.py --openwrt openwrt 2>&1 | tee prepare.log
+          mkdir -p evidence
+          cp openwrt/.config evidence/full.config
+          cp openwrt/.fxs-build-source.json evidence/source.json
+          git -C openwrt diff --binary > evidence/board.patch
+      - name: Download sources
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          make download -j8 V=s 2>&1 | tee ../download.log
+          if find dl -type f -size -1024c | grep -q .; then
+            echo 'Review any unexpectedly small downloads in download.log'
+          fi
+      - name: Build firmware and matching packages
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          make -j2 V=s 2>&1 | tee ../build.log
+      - name: Verify firmware and package ABI
+        run: |
+          set -euo pipefail
+          python3 kit/fxs-build-kit/scripts/verify-build.py --openwrt openwrt 2>&1 | tee verify.log
+          cp openwrt/.config evidence/final.config
+          git -C openwrt diff --binary > evidence/final-source.patch
+          cp openwrt/bin/targets/rtl9617c/generic/fxs-build-verification.json evidence/
+      - name: Upload firmware and all matching APK packages
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-h10-fxs-firmware-${{ github.run_number }}
+          path: |
+            openwrt/bin/targets/rtl9617c/generic/
+            openwrt/bin/packages/
+            evidence/
+          retention-days: 30
+          if-no-files-found: error
+          compression-level: 1
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-h10-fxs-logs-${{ github.run_number }}
+          path: |
+            *.log
+            evidence/
+            openwrt/logs/
+            openwrt/.config
+            openwrt/.fxs-build-source.json
+            openwrt/bin/targets/rtl9617c/generic/*buildinfo
+          include-hidden-files: true
+          retention-days: 14
+          if-no-files-found: warn
