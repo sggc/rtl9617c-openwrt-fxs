@@ -4,6 +4,9 @@
  * Raw mono 8 kHz S16_LE PCM. No SIP, codec or hook-event simulation.
  * Fixes TCP odd-byte loss, FXS short writes and send(EAGAIN) spinning.
  * Each direction has one bounded queue; bytes are removed ONLY after success.
+ * Startup buffers 1280 PCM bytes (80 ms) before the first FXS write; once
+ * primed, the ordinary nonblocking queue runs without repeated rebuffering.
+ * This provides startup headroom, not protection against arbitrary later stalls.
  * Each client starts with empty queues. Disconnect discards that session's queues
  * explicitly (logged); an incomplete final S16 sample is reported, never padded.
  * As in the original TCP mode: tone off + ACTIVE on connect, STANDBY on close.
@@ -32,6 +35,7 @@
 #define FXS_IOC_SET_TONE _IOW('F', 4, int)
 #define QUEUE_CAPACITY 65536U
 #define IO_CHUNK 4096U
+#define STARTUP_PREBUFFER_BYTES 1280U /* 640 samples / 8000 Hz = 80 ms */
 
 struct queue {
     uint8_t bytes[QUEUE_CAPACITY];
@@ -84,6 +88,8 @@ static int serve_client(int client)
     struct counts c = { 0 };
     int fxs = -1, rc = 0, state = 2, off = 0;
     bool controls_attempted = false;
+    bool primed = false;
+    size_t startup_buffered_bytes = 0;
     const char *reason = "signal";
 
     fxs = open(FXS_DEV, O_RDWR | O_NONBLOCK);
@@ -112,7 +118,14 @@ static int serve_client(int client)
          * its following byte arrives. No truncation of TCP recv() results. */
         if (QUEUE_CAPACITY - to_tcp.used >= 2)
             p[0].events |= POLLIN;
-        if (to_fxs.used >= 2)
+        /* Do not expose a tiny first TCP fragment to the PCM timer. At the
+         * first 80-ms queue threshold, latch primed for this client forever.
+         * We do not insert samples or rebuffer later gaps. */
+        if (!primed && to_fxs.used >= STARTUP_PREBUFFER_BYTES) {
+            primed = true;
+            startup_buffered_bytes = to_fxs.used;
+        }
+        if (primed && to_fxs.used >= 2)
             p[0].events |= POLLOUT;
         if (to_fxs.used < QUEUE_CAPACITY)
             p[1].events |= POLLIN;
@@ -159,7 +172,7 @@ static int serve_client(int client)
                 c.would_block++;
             }
         }
-        if ((p[0].revents & POLLOUT) && to_fxs.used >= 2) {
+        if ((p[0].revents & POLLOUT) && primed && to_fxs.used >= 2) {
             size_t want = minimum(to_fxs.used & ~(size_t)1, IO_CHUNK);
             ssize_t n = write(fxs, to_fxs.bytes, want);
             if (n > 0) {
@@ -243,12 +256,14 @@ cleanup:
     fprintf(stderr,
             "Client ended: %s; tcp_received=%llu fxs_written=%llu "
             "fxs_read=%llu tcp_sent=%llu pending_to_fxs=%zu pending_to_tcp=%zu "
-            "short_writes=%llu would_block=%llu incomplete_pcm_byte=%u\n",
+            "short_writes=%llu would_block=%llu incomplete_pcm_byte=%u "
+            "startup_prebuffer_bytes=%u startup_buffered_bytes=%zu primed=%u\n",
             reason, (unsigned long long)c.tcp_received,
             (unsigned long long)c.fxs_written, (unsigned long long)c.fxs_read,
             (unsigned long long)c.tcp_sent, to_fxs.used, to_tcp.used,
             (unsigned long long)c.short_writes, (unsigned long long)c.would_block,
-            (unsigned int)(to_fxs.used & 1));
+            (unsigned int)(to_fxs.used & 1), STARTUP_PREBUFFER_BYTES,
+            startup_buffered_bytes, (unsigned int)primed);
     return rc;
 }
 
