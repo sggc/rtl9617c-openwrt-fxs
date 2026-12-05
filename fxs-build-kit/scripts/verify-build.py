@@ -18,7 +18,7 @@ import sys
 # Same directory as prepare.py, including when invoked outside the kit.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from prepare import (DTS, FEED_COMMIT, FXS_COMMIT, OPENWRT_COMMIT, PROFILE,
-                     assert_config, digest)
+                     assert_config, assert_default_packages, digest)
 
 REQUIRED_PACKAGES = (
     "kmod-sound-core", "kmod-rtl9617c-fxs", "rtl9617c-fxs-tools",
@@ -162,7 +162,14 @@ def verify(root: Path, apk: Path | None = None) -> Path:
                            (root / "feeds/rtl9617c/rtl9617c-fxs", FXS_COMMIT)):
         if git_head(path) != expected:
             raise ValueError("source checkout moved since preparation: " + str(path))
-    assert_config(require_file(root / ".config").read_text(encoding="utf-8"))
+    if source.get("status") != "configuration-checked":
+        raise ValueError("preparation did not finish its configuration checks")
+    default_packages = source.get("cu_default_packages")
+    if not isinstance(default_packages, list) or not default_packages:
+        raise ValueError("preparation provenance lacks the CU default package list")
+    final_config = require_file(root / ".config").read_text(encoding="utf-8")
+    assert_config(final_config)
+    assert_default_packages(final_config, default_packages)
     if digest(root / DTS) != source.get("board_dts_after_sha256"):
         raise ValueError("prepared board DTS changed since preparation")
     required = [require_file(target / name) for name in

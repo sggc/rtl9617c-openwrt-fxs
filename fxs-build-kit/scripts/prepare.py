@@ -2,8 +2,9 @@
 """Prepare an explicitly pinned, clean OpenWrt checkout for PT1570 CU FXS.
 
 Run on the Linux CI builder. This modifies only --openwrt, never a device.
-All other feeds retain their upstream definitions; their resolved commits and
-submodule commits are recorded, so this is not a claim of fully locked feeds.
+The video feed is excluded. Remaining feeds retain their upstream definitions;
+their resolved commits and submodule commits are recorded, so this is not a
+claim of fully locked feeds.
 """
 from __future__ import annotations
 
@@ -21,9 +22,14 @@ FXS_COMMIT = "aaf9adfd00a1fc0f3b5dbd608791d79a2ff02f93"
 FEED_URL = "https://github.com/crysister/rtl9617c-packages.git"
 PROFILE = "youhua_pt1570_h10_cu_2p5g"
 DTS = "target/linux/rtl9617c/dts/rtl9617c-pt1570-h10-cu.dts"
+# Explicit virtual names from the upstream CU defaults, default provider first.
+DEFAULT_PACKAGE_PROVIDERS = {
+    "tc": ("tc-tiny", "tc-bpf", "tc-full"),
+    "mtr": ("mtr-nojson", "mtr-json"),
+}
 REQUIRED_CONFIG = (
     "TARGET_rtl9617c", "TARGET_rtl9617c_generic",
-    "USE_APK", "JSON_OVERVIEW_IMAGE_INFO",
+    "USE_APK", "JSON_OVERVIEW_IMAGE_INFO", "LUCI_LANG_zh_Hans",
     f"TARGET_rtl9617c_generic_DEVICE_{PROFILE}",
     "PACKAGE_audio-support", "PACKAGE_kmod-sound-core",
     "PACKAGE_kmod-rtl9617c-fxs", "PACKAGE_rtl9617c-fxs-tools",
@@ -74,7 +80,57 @@ def pin_feed(text: str) -> str:
     matches = re.findall(r"^(src-\S+\s+rtl9617c\s+.*)$", text, re.M)
     if len(matches) != 1:
         raise ValueError("expected exactly one rtl9617c feed definition")
-    return text.replace(matches[0], f"src-git-full rtl9617c {FEED_URL}^{FEED_COMMIT}")
+    text = text.replace(matches[0], f"src-git-full rtl9617c {FEED_URL}^{FEED_COMMIT}")
+    # This voice/network image has no video consumers. Even unselected video
+    # packages introduced Qt Kconfig cycles when installing entire feeds.
+    return "\n".join(line for line in text.splitlines()
+                     if not re.match(r"src-\S+\s+video(?:\s|$)", line)) + "\n"
+
+
+def cu_default_packages(text: str) -> list[str]:
+    """Expand the simple COMMON + board package list in the pinned image file."""
+    text = text.replace("\\\n", " ")
+    common = []
+    for operation, value in re.findall(
+            r"^RTL9617C_COMMON_PACKAGES\s*(:=|\+=)\s*(.*)$", text, re.M):
+        if operation == ":=":
+            common = []
+        common.extend(value.split("#", 1)[0].split())
+    match = re.search(r"^define Device/" + re.escape(PROFILE) + r"\s*\n(.*?)^endef\s*$",
+                      text, re.M | re.S)
+    if not match:
+        raise ValueError("pinned image Makefile lacks the CU profile")
+    package_line = re.search(r"^\s*DEVICE_PACKAGES\s*:=\s*(.*)$", match[1], re.M)
+    if not package_line or not common:
+        raise ValueError("could not expand CU default package list")
+    value = package_line[1].replace("$(RTL9617C_COMMON_PACKAGES)", " ".join(common))
+    packages = value.split("#", 1)[0].split()
+    if not packages or any(not re.fullmatch(r"[A-Za-z0-9_.+\-]+", item) for item in packages):
+        raise ValueError("unsupported expression in CU default packages")
+    return sorted(set(packages))
+
+
+def assert_default_packages(text: str, packages: list[str]) -> None:
+    values = config_values(text)
+    missing = [name for name in packages if not any(
+        values.get("PACKAGE_" + provider) == "y"
+        for provider in DEFAULT_PACKAGE_PROVIDERS.get(name, (name,)))]
+    if missing:
+        raise ValueError("CU default packages were lost from defconfig: " + ", ".join(missing))
+
+
+def check_defconfig_output(text: str) -> None:
+    if re.search(r"recursive dependency detected|(?:^|\n)[^\n]*\berror:", text, re.I):
+        raise ValueError("Kconfig reported an error despite make's exit status; inspect the defconfig log")
+
+
+def run_defconfig(root: Path) -> None:
+    print("+ make defconfig", flush=True)
+    result = subprocess.run(["make", "defconfig"], cwd=root, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    check_defconfig_output(result.stdout)
 
 
 def enable_fxs(text: str) -> str:
@@ -114,11 +170,15 @@ def prepare(root: Path, config: Path) -> None:
         raise ValueError("FXS submodule does not match the reviewed commit")
     # Refresh the package index after initializing nested package repositories.
     run(["./scripts/feeds", "update", "-i", "rtl9617c"], root)
-    run(["./scripts/feeds", "install", "-a"], root)
+    default_packages = cu_default_packages(
+        (root / "target/linux/rtl9617c/image/Makefile").read_text(encoding="utf-8"))
+    requested_packages = sorted({DEFAULT_PACKAGE_PROVIDERS.get(name, (name,))[0]
+                                 for name in default_packages} | {
+        name.removeprefix("PACKAGE_") for name in REQUIRED_CONFIG if name.startswith("PACKAGE_")
+    })
+    run(["./scripts/feeds", "install", *requested_packages], root)
     dts_path.write_text(dts_text, encoding="utf-8")
     (root / ".config").write_text(template, encoding="utf-8")
-    run(["make", "defconfig"], root)
-    assert_config((root / ".config").read_text(encoding="utf-8"))
     resolved = {}
     for directory in sorted((root / "feeds").iterdir()):
         if directory.is_dir() and (directory / ".git").exists():
@@ -131,15 +191,26 @@ def prepare(root: Path, config: Path) -> None:
         "schema": 1, "openwrt_commit": OPENWRT_COMMIT,
         "rtl9617c_feed_commit": FEED_COMMIT, "fxs_commit": FXS_COMMIT,
         "profile": PROFILE, "config_template_sha256": digest(config),
-        "prepared_config_sha256": digest(root / ".config"),
+        "status": "sources-ready-before-defconfig",
+        "cu_default_packages": default_packages,
+        "requested_feed_packages": requested_packages,
+        "default_package_providers": DEFAULT_PACKAGE_PROVIDERS,
+        "excluded_feeds": ["video"],
         "board_dts": DTS, "board_dts_before_sha256": dts_before,
         "board_dts_after_sha256": digest(dts_path),
         "board_change": "append &fxs status=okay; no pinmux or analog profile changes",
         "feeds": resolved,
         "scope": "new firmware and matching packages; not old ABI compatibility",
     }
-    (root / ".fxs-build-source.json").write_text(
-        json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    source_record = root / ".fxs-build-source.json"
+    source_record.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    run_defconfig(root)
+    final_config = (root / ".config").read_text(encoding="utf-8")
+    assert_config(final_config)
+    assert_default_packages(final_config, default_packages)
+    record["status"] = "configuration-checked"
+    record["prepared_config_sha256"] = digest(root / ".config")
+    source_record.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print("Preparation checks passed. Firmware build and hardware validation have NOT run.")
 
 
